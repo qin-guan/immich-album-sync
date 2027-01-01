@@ -98,4 +98,58 @@ class AlbumSyncTest {
         AlbumSync(settings).poll()
         assertTrue(calls.all { it.startsWith("GET") })
     }
+    @Test
+    fun mergesTwoSourcesIntoOneNewAlbumAndConvergesEverywhere() {
+        val members = mutableMapOf("one" to mutableSetOf("x"), "two" to mutableSetOf("y"))
+        val instances = listOf("one", "two", "three").map { node ->
+            server.createContext("/$node/") { req ->
+                val call = req.requestMethod + " " + req.requestURI.path.removePrefix("/$node")
+                calls.add(call)
+                val body = req.requestBody.reader().readText()
+                val response = when (call) {
+                    "GET /albums" -> if (node in members) "[$album]" else "[]"
+                    "GET /albums/a" -> {
+                        val photos = members.getValue(node).joinToString { checksum ->
+                            photo.replace("qZk+NkcGgWq6PiVxeFDCbJzQ2J0=", checksum)
+                                .replace("\"p\"", "\"$node-$checksum\"")
+                        }
+                        album.dropLast(1) + ""","assets":[$photos]}"""
+                    }
+                    "POST /albums" -> album.also { members[node] = mutableSetOf() }
+                    "POST /assets/bulk-upload-check" -> {
+                        val checksum = if ("\"x\"" in body) "x" else "y"
+                        val source = if (checksum == "x") "one" else "two"
+                        """{"results":[{"id":"$source-$checksum","action":"reject",
+                            "reason":"duplicate","assetId":"$node-$checksum"}]}"""
+                    }
+                    "PUT /albums/a/assets" -> {
+                        val checksum = listOf("x", "y").single { "$node-$it" in body }
+                        members.getValue(node).add(checksum)
+                        """[{"id":"$node-$checksum","success":true}]"""
+                    }
+                    else -> "unexpected"
+                }.toByteArray()
+                req.responseHeaders.add("Content-Type", "application/json")
+                req.sendResponseHeaders(200, response.size.toLong())
+                req.responseBody.use { it.write(response) }
+            }
+            Endpoint("$url/$node", node)
+        }
+        val sync = AlbumSync(Settings(null, null, instances = instances, dryRun = false))
+        sync.poll()
+        assertEquals(3, members.size)
+        members.values.forEach { assertEquals(setOf("x", "y"), it) }
+        assertEquals(1, calls.count { it == "POST /albums" })
+        calls.clear()
+        sync.poll()
+        assertEquals(6, calls.size)
+        assertTrue(calls.all { it.startsWith("GET") })
+    }
+
+    @Test
+    fun rejectsIncompleteOrMixedGroups() {
+        val endpoint = Endpoint(url, "key")
+        assertThrows(IllegalArgumentException::class.java) { Settings(null, null, instances = listOf(endpoint)) }
+        assertThrows(IllegalArgumentException::class.java) { settings.copy(instances = listOf(endpoint)) }
+    }
 }

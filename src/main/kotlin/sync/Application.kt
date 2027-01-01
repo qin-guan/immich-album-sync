@@ -19,7 +19,24 @@ fun main(args: Array<String>) {
 }
 
 @ConfigurationProperties("sync")
-data class Settings(val left: Endpoint, val right: Endpoint, val dryRun: Boolean = true)
+data class Settings(
+    val left: Endpoint?,
+    val right: Endpoint?,
+    val dryRun: Boolean = true,
+    val instances: List<Endpoint> = emptyList(),
+) {
+    val endpoints = instances.ifEmpty { listOfNotNull(left, right) }
+
+    init {
+        require(instances.isEmpty() || (left == null && right == null)) {
+            "Configure either sync.instances or sync.left and sync.right"
+        }
+        require(endpoints.size >= 2) { "Configure at least two Immich instances" }
+        require(endpoints.distinctBy { it.url.trimEnd('/') to it.key }.size == endpoints.size) {
+            "Duplicate Immich endpoint and API key"
+        }
+    }
+}
 
 class Endpoint(val url: String, val key: String) {
     init {
@@ -31,50 +48,61 @@ class Endpoint(val url: String, val key: String) {
 @Component
 class AlbumSync(settings: Settings) {
     private val log = LoggerFactory.getLogger(javaClass)
-    private val left = Immich(settings.left)
-    private val right = Immich(settings.right)
+    private val clients = settings.endpoints.map(::Immich)
     private val dryRun = settings.dryRun
 
     @Scheduled(fixedDelayString = "\${sync.interval:PT15M}")
     fun poll() {
-        log.info("Starting sync, dry run = {}", dryRun)
-        try {
-            val a = left.albums()
-            val b = right.albums()
-            for (name in a.keys + b.keys) {
-                val first = a[name].orEmpty()
-                val second = b[name].orEmpty()
-                if (first.size > 1 || second.size > 1 || (first + second).any { !it.privateAlbum }) {
-                    log.warn("Skipping shared or ambiguous album {}", name)
-                    continue
-                }
-                try {
-                    val x = first.singleOrNull()?.let { left.assets(it) }
-                    val y = second.singleOrNull()?.let { right.assets(it) }
-                    if (x != null) copy(name, left, right, second.singleOrNull(), x - y.orEmpty().keys)
-                    if (y != null) copy(name, right, left, first.singleOrNull(), y - x.orEmpty().keys)
-                } catch (e: Exception) {
-                    log.error("Album {} failed, retrying next poll: {}", name, e.javaClass.simpleName)
-                }
-            }
-            log.info("Poll complete")
+        log.info("Starting sync across {} instances, dry run = {}", clients.size, dryRun)
+        val catalogs = try {
+            clients.associateWith { it.albums() }
         } catch (e: Exception) {
             log.error("Listing albums failed: {}", e.javaClass.simpleName)
+            return
+        }
+
+        for (name in catalogs.values.flatMap { it.keys }.toSet()) {
+            val matches = catalogs.mapValues { it.value[name].orEmpty() }
+            if (matches.values.any { albums -> albums.size > 1 || albums.any { !it.privateAlbum } }) {
+                log.warn("Skipping shared or ambiguous album {}", name)
+                continue
+            }
+            try {
+                syncAlbum(name, matches.mapValues { it.value.singleOrNull() })
+            } catch (e: Exception) {
+                log.error("Reading album {} failed: {}", name, e.javaClass.simpleName)
+            }
+        }
+        log.info("Poll complete")
+    }
+
+    private fun syncAlbum(name: String, albums: Map<Immich, Album?>) {
+        val snapshots = albums.mapValues { (client, album) -> album?.let(client::assets).orEmpty() }
+        val sources = mutableMapOf<String, Immich>()
+        for ((client, assets) in snapshots) {
+            for (checksum in assets.keys) sources.putIfAbsent(checksum, client)
+        }
+
+        for ((target, existing) in albums) {
+            val missing = sources - snapshots.getValue(target).keys
+            if (existing != null && missing.isEmpty()) continue
+            log.info("Album {} on {}: create={}, missing={}", name, target.url, existing == null, missing.size)
+            if (dryRun) continue
+            try {
+                val album = existing ?: target.create(name)
+                // Keep each check batch within one instance's asset ID namespace.
+                for ((source, entries) in missing.entries.groupBy { it.value }) {
+                    val assets = snapshots.getValue(source)
+                    copy(source, target, album, entries.map { assets.getValue(it.key) })
+                }
+            } catch (e: Exception) {
+                log.error("Album {} on {} failed: {}", name, target.url, e.javaClass.simpleName)
+            }
         }
     }
 
-    private fun copy(
-        name: String,
-        source: Immich,
-        target: Immich,
-        existing: Album?,
-        missing: Map<String, Asset>,
-    ) {
-        if (existing != null && missing.isEmpty()) return
-        log.info("Album {} on {}: create={}, missing={}", name, target.url, existing == null, missing.size)
-        if (dryRun) return
-        val album = existing ?: target.create(name)
-        for (batch in missing.values.chunked(100)) {
+    private fun copy(source: Immich, target: Immich, album: Album, missing: List<Asset>) {
+        for (batch in missing.chunked(100)) {
             val checks = target.check(batch)
             val ids = batch.mapNotNull { asset ->
                 try {
